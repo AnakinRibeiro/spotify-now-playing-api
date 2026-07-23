@@ -1,9 +1,20 @@
 const TOKEN_ENDPOINT = "https://accounts.spotify.com/api/token";
 const NOW_PLAYING_ENDPOINT =
   "https://api.spotify.com/v1/me/player/currently-playing";
+const RECENTLY_PLAYED_ENDPOINT =
+  "https://api.spotify.com/v1/me/player/recently-played";
+
+/**
+ * Where the returned track came from, so the UI can label it
+ * ("Now playing" vs "Last played") without guessing from `isPlaying`.
+ */
+export type TrackSource = "now-playing" | "recently-played" | "none";
 
 export type NowPlaying = {
   isPlaying: boolean;
+  source: TrackSource;
+  /** ISO timestamp; only set when `source` is "recently-played". */
+  playedAt: string | null;
   title: string;
   artist: string;
   album: string;
@@ -15,6 +26,8 @@ export type NowPlaying = {
 
 export const NOT_PLAYING: NowPlaying = {
   isPlaying: false,
+  source: "none",
+  playedAt: null,
   title: "",
   artist: "",
   album: "",
@@ -81,21 +94,90 @@ async function getAccessToken(): Promise<string> {
   return data.access_token;
 }
 
+type SpotifyTrack = {
+  name?: string;
+  duration_ms?: number;
+  external_urls?: { spotify?: string };
+  artists?: Array<{ name?: string }>;
+  album?: {
+    name?: string;
+    images?: Array<{ url?: string; width?: number; height?: number }>;
+  };
+};
+
 type SpotifyCurrentlyPlaying = {
   is_playing?: boolean;
   progress_ms?: number | null;
   currently_playing_type?: string;
-  item?: {
-    name?: string;
-    duration_ms?: number;
-    external_urls?: { spotify?: string };
-    artists?: Array<{ name?: string }>;
-    album?: {
-      name?: string;
-      images?: Array<{ url?: string; width?: number; height?: number }>;
-    };
-  } | null;
+  item?: SpotifyTrack | null;
 };
+
+type SpotifyRecentlyPlayed = {
+  items?: Array<{
+    track?: SpotifyTrack | null;
+    played_at?: string;
+  }>;
+};
+
+/** Maps the track fields shared by the currently-playing and recently-played payloads. */
+function mapTrack(track: SpotifyTrack) {
+  const images = track.album?.images ?? [];
+  const largestImage = images.reduce<{ url?: string; width?: number } | null>(
+    (best, image) =>
+      best && (best.width ?? 0) >= (image.width ?? 0) ? best : image,
+    null,
+  );
+
+  return {
+    title: track.name ?? "",
+    artist: (track.artists ?? [])
+      .map((artist) => artist.name)
+      .filter((name): name is string => Boolean(name))
+      .join(", "),
+    album: track.album?.name ?? "",
+    albumImageUrl: largestImage?.url ?? null,
+    durationMs: track.duration_ms ?? 0,
+    songUrl: track.external_urls?.spotify ?? null,
+  };
+}
+
+/**
+ * Most recent track from the listening history.
+ *
+ * Returns `null` instead of throwing: this is a fallback for the
+ * nothing-is-playing case, so a missing `user-read-recently-played` scope
+ * should degrade to the empty shape rather than turn a fine response into an
+ * error one.
+ */
+async function getLastPlayed(accessToken: string): Promise<NowPlaying | null> {
+  const url = new URL(RECENTLY_PLAYED_ENDPOINT);
+  url.searchParams.set("limit", "1");
+
+  const response = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (!response.ok) {
+    console.error(
+      `Spotify recently-played request failed (${response.status}): ${await response.text()}`,
+    );
+    return null;
+  }
+
+  const body = (await response.json()) as SpotifyRecentlyPlayed;
+  const entry = body.items?.[0];
+  if (!entry?.track) {
+    return null;
+  }
+
+  return {
+    ...NOT_PLAYING,
+    source: "recently-played",
+    playedAt: entry.played_at ?? null,
+    // `progressMs` is meaningless for a finished track — leave it at 0.
+    ...mapTrack(entry.track),
+  };
+}
 
 export async function getNowPlaying(): Promise<NowPlaying> {
   const accessToken = await getAccessToken();
@@ -106,7 +188,7 @@ export async function getNowPlaying(): Promise<NowPlaying> {
 
   // 204 = nothing playing; 404 = no active device.
   if (response.status === 204 || response.status === 404) {
-    return NOT_PLAYING;
+    return (await getLastPlayed(accessToken)) ?? NOT_PLAYING;
   }
 
   if (!response.ok) {
@@ -119,30 +201,19 @@ export async function getNowPlaying(): Promise<NowPlaying> {
 
   const body = (await response.json()) as SpotifyCurrentlyPlaying;
   const item = body.item;
+  const isPlaying = body.is_playing ?? false;
 
-  // Podcasts/episodes come back without a track `item` shape we can map.
-  if (!item) {
-    return { ...NOT_PLAYING, isPlaying: body.is_playing ?? false };
+  // Podcasts/episodes come back without a track `item` shape we can map, and a
+  // paused player is treated the same as nothing playing.
+  if (!item || !isPlaying) {
+    return (await getLastPlayed(accessToken)) ?? NOT_PLAYING;
   }
 
-  const images = item.album?.images ?? [];
-  const largestImage = images.reduce<{ url?: string; width?: number } | null>(
-    (best, image) =>
-      best && (best.width ?? 0) >= (image.width ?? 0) ? best : image,
-    null,
-  );
-
   return {
-    isPlaying: body.is_playing ?? false,
-    title: item.name ?? "",
-    artist: (item.artists ?? [])
-      .map((artist) => artist.name)
-      .filter((name): name is string => Boolean(name))
-      .join(", "),
-    album: item.album?.name ?? "",
-    albumImageUrl: largestImage?.url ?? null,
+    isPlaying: true,
+    source: "now-playing",
+    playedAt: null,
     progressMs: body.progress_ms ?? 0,
-    durationMs: item.duration_ms ?? 0,
-    songUrl: item.external_urls?.spotify ?? null,
+    ...mapTrack(item),
   };
 }

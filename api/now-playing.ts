@@ -17,11 +17,15 @@ export default async function handler(
   try {
     const nowPlaying = await getNowPlaying();
 
-    // Short cache: the track changes often, but this keeps a busy portfolio
-    // page from burning through Spotify's rate limit.
+    // Short cache while a track is live: it changes often, but this keeps a
+    // busy portfolio page from burning through Spotify's rate limit. A
+    // last-played result is stable for much longer, and caching it harder also
+    // caps how often the extra recently-played call fires while idle.
     res.setHeader(
       "Cache-Control",
-      "public, s-maxage=30, stale-while-revalidate=60",
+      nowPlaying.source === "now-playing"
+        ? "public, s-maxage=30, stale-while-revalidate=60"
+        : "public, s-maxage=300, stale-while-revalidate=600",
     );
     res.status(200).json(nowPlaying);
   } catch (error) {

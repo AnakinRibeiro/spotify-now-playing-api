@@ -1,7 +1,8 @@
 # spotify-now-playing-api
 
 A tiny Vercel serverless API that returns what you're currently listening to on
-Spotify, shaped for direct consumption by a portfolio site.
+Spotify — falling back to your last played track when nothing is on — shaped for
+direct consumption by a portfolio site.
 
 ## Endpoint
 
@@ -14,6 +15,8 @@ Response `200`:
 ```json
 {
   "isPlaying": true,
+  "source": "now-playing",
+  "playedAt": null,
   "title": "Weird Fishes / Arpeggi",
   "artist": "Radiohead",
   "album": "In Rainbows",
@@ -24,14 +27,28 @@ Response `200`:
 }
 ```
 
-When nothing is playing (Spotify returns `204`/`404`), the same shape comes back
-with `isPlaying: false` and empty values. On failure the response carries an
-extra `error` string plus the same empty shape, so the UI never has to handle a
-missing field.
+`source` tells the UI what it got, so it can label the track without inferring
+from `isPlaying`:
 
-Successful responses are cached at the edge for 30s
-(`s-maxage=30, stale-while-revalidate=60`) to stay well inside Spotify's rate
-limits.
+| `source`           | Meaning                                                     |
+| ------------------ | ----------------------------------------------------------- |
+| `now-playing`      | A track is playing right now. `playedAt` is `null`.          |
+| `recently-played`  | Nothing is playing; this is the last track from history. `isPlaying` is `false`, `progressMs` is `0`, and `playedAt` is the ISO time it was played. |
+| `none`             | Nothing playing and no usable history. All fields empty.     |
+
+Nothing playing means Spotify returned `204`/`404`, the player is paused, or the
+current item isn't a track (a podcast episode). In each of those cases the API
+makes a second call to `/v1/me/player/recently-played?limit=1` using the same
+access token. If that call fails — most likely a missing scope — the response
+falls back to `source: "none"` rather than erroring.
+
+On failure the response carries an extra `error` string plus the empty shape, so
+the UI never has to handle a missing field.
+
+Successful responses are cached at the edge: 30s while a track is playing
+(`s-maxage=30, stale-while-revalidate=60`), 300s otherwise
+(`s-maxage=300, stale-while-revalidate=600`) since a last-played result is
+stable for much longer.
 
 ## Environment variables
 
@@ -39,12 +56,21 @@ limits.
 | ------------------------ | -------- | ------------------------------------------------------------------ |
 | `SPOTIFY_CLIENT_ID`      | yes      | From the Spotify developer dashboard                               |
 | `SPOTIFY_CLIENT_SECRET`  | yes      | From the Spotify developer dashboard                               |
-| `SPOTIFY_REFRESH_TOKEN`  | yes      | Must be scoped with `user-read-currently-playing`                  |
+| `SPOTIFY_REFRESH_TOKEN`  | yes      | Scoped with `user-read-currently-playing user-read-recently-played` |
 | `ALLOWED_ORIGINS`        | no       | Comma-separated origins for CORS. Unset means `*`.                 |
 
-The refresh token needs the `user-read-currently-playing` scope (adding
-`user-read-playback-state` also works). If yours was generated without it,
-Spotify returns `403` and the API will surface that in the `error` field.
+The refresh token needs two scopes:
+
+- `user-read-currently-playing` — the live track (`user-read-playback-state`
+  also works). Missing it makes Spotify return `403`, surfaced in the `error`
+  field.
+- `user-read-recently-played` — the last-played fallback. Missing it is not
+  fatal: the fallback is skipped and you get `source: "none"` whenever nothing
+  is playing.
+
+Scopes are baked into the refresh token at authorization time, so **if your
+token predates this feature you must re-run the OAuth flow** with both scopes to
+get the fallback working.
 
 ## Local development
 
@@ -74,6 +100,8 @@ import { useEffect, useState } from "react";
 
 type NowPlaying = {
   isPlaying: boolean;
+  source: "now-playing" | "recently-played" | "none";
+  playedAt: string | null;
   title: string;
   artist: string;
   album: string;
