@@ -1,0 +1,15 @@
+{
+  "name": "spotify-now-playing-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Serverless API returning the currently-playing Spotify track for a portfolio site.",
+  "scripts": {
+    "dev": "vercel dev",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@vercel/node": "^5.1.14",
+    "typescript": "^5.7.3",
+    "vercel": "^41.1.0"
+  }
+}
